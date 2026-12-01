@@ -19,7 +19,7 @@ namespace ZedZone.BetterSpecialWeapons
     {
         public const string PluginGuid = "zedzone.betterspecialweapons";
         public const string PluginName = "Better Special Weapons";
-        public const string PluginVersion = "1.3.1";
+        public const string PluginVersion = "1.3.2";
 
         internal static ManualLogSource Logs;
         private Harmony _harmony;
@@ -183,6 +183,7 @@ namespace ZedZone.BetterSpecialWeapons
                 typeof(Patch_BasicLaserWeapon_HitTerrainObject_Scope),
                 typeof(Patch_BasicLaserWeapon_HitUnderground_Scope),
                 typeof(Patch_BasicTeslaWeapon_HitTerrainObject_Scope),
+                typeof(Patch_BasicRangedWeapon_GetDamage),
                 typeof(Patch_BasicTeslaWeapon_Human_FireEnergy),
                 typeof(Patch_BasicLaserWeapon_Human_FireEnergy),
 
@@ -200,14 +201,12 @@ namespace ZedZone.BetterSpecialWeapons
                     skipped++;
             }
 
-            int nativeHooked = NativeDamageHook.Install(_harmony);
             int hooked = _harmony.GetPatchedMethods().Count();
-            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} Harmony method(s) + {nativeHooked} native hook(s).");
+            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} method(s) hooked.");
         }
 
         public override bool Unload()
         {
-            NativeDamageHook.Uninstall();
             _harmony?.UnpatchSelf();
             _harmony = null;
             BeamWeaponState.ClearAll();

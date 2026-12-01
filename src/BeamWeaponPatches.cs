@@ -1,12 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
-using Il2CppInterop.Common;
-using Il2CppInterop.Runtime.Runtime;
 using UnityEngine;
 using ZedZone.HordeMode;
 using ZedZone.Net;
@@ -928,157 +923,37 @@ namespace ZedZone.BetterSpecialWeapons
     }
 
     /// <summary>
-    /// 使用原生钩子拦截 BasicRangedWeapon.get_damage：在非地形拆墙作用域内（99.9% 远程开火调用）零包装直接转发；
-    /// 若检测到其他模组已对 get_damage 打过 Harmony/原生补丁或原生挂钩失败，则自动回退到 HarmonyX 补丁。
+    /// 在采矿激光器与特斯拉枪的地形/矿石伤害作用域内换算对应的环境破坏倍率，保证与其他伤害类模组通过标准 Harmony 链安全共存。
     /// </summary>
-    internal static unsafe class NativeDamageHook
-    {
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate float GetDamageNativeDelegate(IntPtr instancePtr, IntPtr methodInfo);
-
-        private static volatile bool _unloading;
-        private static INativeDetour _detour;
-        private static GetDamageNativeDelegate _callback;
-        private static GetDamageNativeDelegate _orig;
-
-        internal static int Install(Harmony harmony)
-        {
-            _unloading = false;
-            bool useFallback = false;
-            try
-            {
-                RuntimeHelpers.RunClassConstructor(typeof(BasicRangedWeapon).TypeHandle);
-                var method = AccessTools.PropertyGetter(typeof(BasicRangedWeapon), nameof(BasicRangedWeapon.damage));
-                if (method == null) return 0;
-
-                if (Harmony.GetPatchInfo(method) != null)
-                {
-                    Plugin.Logs?.LogInfo("Detected existing Harmony patch on BasicRangedWeapon.get_damage; using Harmony fallback.");
-                    useFallback = true;
-                }
-                else
-                {
-                    var field = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method);
-                    IntPtr methodInfoPtr = field != null ? (IntPtr)field.GetValue(null) : IntPtr.Zero;
-                    IntPtr nativePtr = methodInfoPtr != IntPtr.Zero
-                        ? UnityVersionHandler.Wrap((Il2CppMethodInfo*)methodInfoPtr).MethodPointer
-                        : IntPtr.Zero;
-
-                    if (nativePtr == IntPtr.Zero || HasNativeJumpPrologue(nativePtr))
-                    {
-                        if (nativePtr != IntPtr.Zero)
-                            Plugin.Logs?.LogInfo("Detected existing native detour on BasicRangedWeapon.get_damage; using Harmony fallback.");
-                        useFallback = true;
-                    }
-                    else
-                    {
-                        _callback = GetDamageDetour;
-                        _detour = INativeDetour.CreateAndApply(nativePtr, _callback, out _orig);
-                        if (_detour != null && _orig != null)
-                            return 1;
-                        useFallback = true;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Logs?.LogWarning($"Native get_damage hook failed ({ex.Message}); falling back to Harmony.");
-                useFallback = true;
-            }
-
-            if (useFallback && harmony != null)
-            {
-                try
-                {
-                    harmony.PatchAll(typeof(Fallback_BasicRangedWeapon_GetDamage));
-                }
-                catch (Exception ex)
-                {
-                    Plugin.Logs?.LogWarning($"Harmony fallback for get_damage failed: {ex.Message}");
-                }
-            }
-
-            return 0;
-        }
-
-        private static bool HasNativeJumpPrologue(IntPtr nativePtr)
-        {
-            byte b0 = *(byte*)nativePtr;
-            byte b1 = *((byte*)nativePtr + 1);
-            if (b0 == 0xE9 || b0 == 0xEB) return true;
-            if (b0 == 0xFF && b1 == 0x25) return true;
-            if ((b0 == 0x48 || b0 == 0x49) && b1 >= 0xB8 && b1 <= 0xBF) return true;
-            return false;
-        }
-
-        internal static void Uninstall()
-        {
-            _unloading = true;
-            if (_detour == null) return;
-            try
-            {
-                _detour.Dispose();
-                _detour = null;
-                _callback = null;
-                _orig = null;
-            }
-            catch (Exception ex)
-            {
-                // 解除失败时保留 detour、回调与原函数委托，保证后续原生跳入可安全透传。
-                Plugin.Logs?.LogWarning($"Failed to dispose native get_damage hook; keeping pass-through alive: {ex.Message}");
-            }
-        }
-
-        private static float GetDamageDetour(IntPtr instancePtr, IntPtr methodInfo)
-        {
-            float res = _orig(instancePtr, methodInfo);
-            if (_unloading || BeamWeaponState.TerrainScopeDepth <= 0 || instancePtr == IntPtr.Zero)
-                return res;
-            return ApplyTerrainScopeSlow(instancePtr, res);
-        }
-
-        internal static float ApplyTerrainScopeSlow(IntPtr instancePtr, float baseDamage)
-        {
-            try
-            {
-                var weapon = new BasicRangedWeapon(instancePtr);
-                var attr = weapon.weaponAttr;
-                if (attr == null || attr.damage <= 0.01f)
-                    return baseDamage;
-
-                if (attr.itemId == SpecialWeaponHelper.IdMiningLaser &&
-                    BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdMiningLaser)
-                {
-                    float mult = Plugin.LaserMiningMultiplier != null ? Plugin.LaserMiningMultiplier.Value : 1.0f;
-                    return baseDamage * (SpecialWeaponHelper.VanillaLaserTerrainDps / attr.damage) * mult;
-                }
-
-                if (attr.itemId == SpecialWeaponHelper.IdTeslaGun &&
-                    BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdTeslaGun)
-                {
-                    float mult = Plugin.TeslaTerrainDamageMultiplier != null ? Plugin.TeslaTerrainDamageMultiplier.Value : 1.0f;
-                    return baseDamage * (SpecialWeaponHelper.VanillaTeslaTerrainDps / attr.damage) * mult;
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.LogOnce("native_get_damage_scope", ex);
-            }
-
-            return baseDamage;
-        }
-    }
-
     [HarmonyPatch(typeof(BasicRangedWeapon), "get_damage")]
-    internal static class Fallback_BasicRangedWeapon_GetDamage
+    internal static class Patch_BasicRangedWeapon_GetDamage
     {
         [HarmonyPostfix]
         private static void Postfix(BasicRangedWeapon __instance, ref float __result)
         {
             if (BeamWeaponState.TerrainScopeDepth <= 0 || __instance == null) return;
-            IntPtr ptr = __instance.Pointer;
-            if (ptr == IntPtr.Zero) return;
-            __result = NativeDamageHook.ApplyTerrainScopeSlow(ptr, __result);
+            try
+            {
+                var attr = __instance.weaponAttr;
+                if (attr == null || attr.damage <= 0.01f) return;
+
+                if (attr.itemId == SpecialWeaponHelper.IdMiningLaser &&
+                    BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdMiningLaser)
+                {
+                    float mult = Plugin.LaserMiningMultiplier != null ? Plugin.LaserMiningMultiplier.Value : 1.0f;
+                    __result = __result * (SpecialWeaponHelper.VanillaLaserTerrainDps / attr.damage) * mult;
+                }
+                else if (attr.itemId == SpecialWeaponHelper.IdTeslaGun &&
+                         BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdTeslaGun)
+                {
+                    float mult = Plugin.TeslaTerrainDamageMultiplier != null ? Plugin.TeslaTerrainDamageMultiplier.Value : 1.0f;
+                    __result = __result * (SpecialWeaponHelper.VanillaTeslaTerrainDps / attr.damage) * mult;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogOnce("get_damage_scope", ex);
+            }
         }
     }
 
