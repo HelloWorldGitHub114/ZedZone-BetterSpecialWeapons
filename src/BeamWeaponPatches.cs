@@ -1,7 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
+using Il2CppInterop.Common;
+using Il2CppInterop.Runtime.Runtime;
 using UnityEngine;
 using ZedZone.HordeMode;
 using ZedZone.Net;
@@ -57,6 +62,14 @@ namespace ZedZone.BetterSpecialWeapons
             IntPtr key = SpecialWeaponHelper.Ptr(weapon);
             if (key != IntPtr.Zero)
                 Trackers.Remove(key);
+        }
+
+        internal static void ClearAll()
+        {
+            Trackers.Clear();
+            PendingChainTickSeconds = 0f;
+            TerrainScopeDepth = 0;
+            TerrainScopeWeaponId = 0;
         }
 
         /// <summary>
@@ -146,16 +159,20 @@ namespace ZedZone.BetterSpecialWeapons
         {
             energy = 0f;
             var props = weapon?.weaponData?.properties;
-            if (props == null || props.Length <= 2) return false;
-            energy = props[2];
+            if (props == null) return false;
+            var span = props.AsSpan();
+            if (span.Length <= 2) return false;
+            energy = span[2];
             return true;
         }
 
         internal static void WriteBatteryEnergy(BasicRangedWeapon weapon, float energy)
         {
             var props = weapon?.weaponData?.properties;
-            if (props == null || props.Length <= 2) return;
-            props[2] = Mathf.Max(0f, energy);
+            if (props == null) return;
+            var span = props.AsSpan();
+            if (span.Length <= 2) return;
+            span[2] = Mathf.Max(0f, energy);
         }
     }
 
@@ -169,6 +186,62 @@ namespace ZedZone.BetterSpecialWeapons
     internal static class Patch_BasicTeslaWeapon_Human_GetAimingPoint
     {
         private const int CharacterLayer = 9;
+
+        private readonly struct SnapCandidate
+        {
+            public readonly float Metric;
+            public readonly int Order;
+            public readonly Vector2 Center;
+            public readonly BasicCharacterController Victim;
+            public readonly IntPtr VictimPtr;
+
+            public SnapCandidate(float metric, int order, Vector2 center, BasicCharacterController victim, IntPtr victimPtr)
+            {
+                Metric = metric;
+                Order = order;
+                Center = center;
+                Victim = victim;
+                VictimPtr = victimPtr;
+            }
+        }
+
+        // 按线程与调用租借原生 List 与候选缓冲，常态零分配，同步重入时自动隔离不覆盖外层结果。
+        private sealed class SnapScratch
+        {
+            public readonly Il2CppSystem.Collections.Generic.List<RaycastHit2D> CorridorHits =
+                new Il2CppSystem.Collections.Generic.List<RaycastHit2D>(32);
+            public readonly Il2CppSystem.Collections.Generic.List<Collider2D> NearCols =
+                new Il2CppSystem.Collections.Generic.List<Collider2D>(32);
+            public readonly Il2CppSystem.Collections.Generic.List<RaycastHit2D> LosHits =
+                new Il2CppSystem.Collections.Generic.List<RaycastHit2D>(16);
+            public readonly List<SnapCandidate> Candidates = new List<SnapCandidate>(16);
+            public bool InUse;
+        }
+
+        [ThreadStatic]
+        private static SnapScratch s_snapScratch;
+
+        private static SnapScratch RentSnapScratch()
+        {
+            var s = s_snapScratch ??= new SnapScratch();
+            if (s.InUse)
+                return new SnapScratch();
+            s.InUse = true;
+            return s;
+        }
+
+        private static void ReturnSnapScratch(SnapScratch s)
+        {
+            if (s == null) return;
+            s.Candidates.Clear();
+            s.InUse = false;
+        }
+
+        private static readonly Comparison<SnapCandidate> s_compareByMetric = static (a, b) =>
+        {
+            int cmp = a.Metric.CompareTo(b.Metric);
+            return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+        };
 
         [HarmonyPostfix]
         private static void Postfix(BasicTeslaWeapon_Human __instance, ref Vector2 __result)
@@ -188,6 +261,7 @@ namespace ZedZone.BetterSpecialWeapons
                 : 1.8f;
             if (snapRadius <= 0.05f) return;
 
+            SnapScratch scratch = RentSnapScratch();
             try
             {
                 Transform muzzle = __instance.gunPoint != null ? __instance.gunPoint : __instance.transform;
@@ -215,23 +289,27 @@ namespace ZedZone.BetterSpecialWeapons
                 int charHitMask = bulletMask & (1 << CharacterLayer);
                 if (charHitMask == 0) charHitMask = 1 << CharacterLayer;
 
+                ContactFilter2D charFilter = SpecialWeaponHelper.MakeLayerFilter(charHitMask);
+                ContactFilter2D bulletFilter = SpecialWeaponHelper.MakeLayerFilter(bulletMask);
+
                 Transform attackerTransform = attacker != null ? attacker.transform : null;
                 IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
                 Vector2 bestPos = __result;
                 BasicCharacterController bestVictim = null;
+                var candidates = scratch.Candidates;
 
-                // 优先级 1：沿“枪口/投影 → 准星”走廊扫掠，始终优先锁定路线前方最近且无墙体遮挡的敌人（避免跨怪电地板）
+                // 优先级 1：沿“枪口/投影 → 准星”走廊扫掠，按距离升序后仅对最近无遮挡目标执行一次视线检测
                 Vector2 visSeg = cursorAnchor - gunPos;
                 float visLen = visSeg.magnitude;
                 Vector2 visDir = visLen > 0.05f ? visSeg / visLen : dir;
 
-                var corridorHits = Physics2D.CircleCastAll(rayOrigin, snapRadius, dir, searchAnchorDist, charHitMask);
-                if (corridorHits != null && corridorHits.Length > 0)
+                int corridorCount = Physics2D.CircleCast(rayOrigin, snapRadius, dir, charFilter, scratch.CorridorHits, searchAnchorDist);
+                if (corridorCount > 0)
                 {
-                    float bestAlong = float.PositiveInfinity;
-                    for (int i = 0; i < corridorHits.Length; i++)
+                    candidates.Clear();
+                    for (int i = 0; i < corridorCount; i++)
                     {
-                        var col = corridorHits[i].collider;
+                        var col = scratch.CorridorHits[i].collider;
                         if (col == null) continue;
                         if (attackerTransform != null && col.transform.IsChildOf(attackerTransform))
                             continue;
@@ -263,28 +341,35 @@ namespace ZedZone.BetterSpecialWeapons
                         if (minPerp > snapRadius + colAllowance)
                             continue;
 
-                        if (along >= bestAlong)
-                            continue;
-
-                        if (!VerifyBeamHitsVictim(rayOrigin, colCenter, attacker, attackerTransform, victimPtr, bulletMask))
-                            continue;
-
-                        bestAlong = along;
-                        bestPos = colCenter;
-                        bestVictim = victim;
+                        candidates.Add(new SnapCandidate(along, i, colCenter, victim, victimPtr));
                     }
+
+                    if (candidates.Count > 1)
+                        candidates.Sort(s_compareByMetric);
+
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        var c = candidates[i];
+                        if (VerifyBeamHitsVictim(scratch.LosHits, rayOrigin, c.Center, attacker, attackerTransform, c.VictimPtr, bulletFilter))
+                        {
+                            bestPos = c.Center;
+                            bestVictim = c.Victim;
+                            break;
+                        }
+                    }
+                    candidates.Clear();
                 }
 
                 // 优先级 2：走廊内无目标时，搜索准星周围 snapRadius 半径内最近的可命中敌人
                 if (bestVictim == null)
                 {
-                    var nearHits = Physics2D.OverlapCircleAll(cursorAnchor, snapRadius, charHitMask);
-                    if (nearHits != null && nearHits.Length > 0)
+                    int nearCount = Physics2D.OverlapCircle(cursorAnchor, snapRadius, charFilter, scratch.NearCols);
+                    if (nearCount > 0)
                     {
-                        float bestCursorDistSq = float.PositiveInfinity;
-                        for (int i = 0; i < nearHits.Length; i++)
+                        candidates.Clear();
+                        for (int i = 0; i < nearCount; i++)
                         {
-                            var col = nearHits[i];
+                            var col = scratch.NearCols[i];
                             if (col == null) continue;
                             if (attackerTransform != null && col.transform.IsChildOf(attackerTransform))
                                 continue;
@@ -303,16 +388,23 @@ namespace ZedZone.BetterSpecialWeapons
                                 continue;
 
                             float cursorDistSq = (colCenter - cursorAnchor).sqrMagnitude;
-                            if (cursorDistSq >= bestCursorDistSq)
-                                continue;
-
-                            if (!VerifyBeamHitsVictim(rayOrigin, colCenter, attacker, attackerTransform, victimPtr, bulletMask))
-                                continue;
-
-                            bestCursorDistSq = cursorDistSq;
-                            bestPos = colCenter;
-                            bestVictim = victim;
+                            candidates.Add(new SnapCandidate(cursorDistSq, i, colCenter, victim, victimPtr));
                         }
+
+                        if (candidates.Count > 1)
+                            candidates.Sort(s_compareByMetric);
+
+                        for (int i = 0; i < candidates.Count; i++)
+                        {
+                            var c = candidates[i];
+                            if (VerifyBeamHitsVictim(scratch.LosHits, rayOrigin, c.Center, attacker, attackerTransform, c.VictimPtr, bulletFilter))
+                            {
+                                bestPos = c.Center;
+                                bestVictim = c.Victim;
+                                break;
+                            }
+                        }
+                        candidates.Clear();
                     }
                 }
 
@@ -327,29 +419,35 @@ namespace ZedZone.BetterSpecialWeapons
             {
                 Plugin.LogOnce("tesla_arc_snap", ex);
             }
+            finally
+            {
+                ReturnSnapScratch(scratch);
+            }
         }
 
         private static bool VerifyBeamHitsVictim(
+            Il2CppSystem.Collections.Generic.List<RaycastHit2D> losHits,
             Vector2 rayOrigin,
             Vector2 targetPoint,
             BasicCharacterController attacker,
             Transform attackerTransform,
             IntPtr expectedVictimPtr,
-            int bulletMask)
+            ContactFilter2D bulletFilter)
         {
             Vector2 delta = targetPoint - rayOrigin;
             float dist = delta.magnitude;
             if (dist < 0.05f) return false;
 
-            var rayHits = Physics2D.RaycastAll(rayOrigin, delta / dist, dist + 0.5f, bulletMask);
-            if (rayHits == null || rayHits.Length == 0) return false;
+            int rayCount = Physics2D.Raycast(rayOrigin, delta / dist, bulletFilter, losHits, dist + 0.5f);
+            if (rayCount <= 0) return false;
 
             float closestSq = float.PositiveInfinity;
             Collider2D closestCol = null;
 
-            for (int i = 0; i < rayHits.Length; i++)
+            for (int i = 0; i < rayCount; i++)
             {
-                var col = rayHits[i].collider;
+                var hit = losHits[i];
+                var col = hit.collider;
                 if (col == null) continue;
                 if (attackerTransform != null && col.transform.IsChildOf(attackerTransform))
                     continue;
@@ -361,7 +459,7 @@ namespace ZedZone.BetterSpecialWeapons
                         continue;
                 }
 
-                Vector2 d = rayHits[i].point - rayOrigin;
+                Vector2 d = hit.point - rayOrigin;
                 float sq = d.sqrMagnitude;
                 if (sq < closestSq)
                 {
@@ -385,6 +483,8 @@ namespace ZedZone.BetterSpecialWeapons
     internal static class Patch_BasicTeslaWeapon_UpdateLaserPoint
     {
         private const int CharacterLayer = 9;
+        private static readonly Il2CppSystem.Collections.Generic.List<Collider2D> s_endCols =
+            new Il2CppSystem.Collections.Generic.List<Collider2D>(16);
 
         [HarmonyPrefix]
         private static void Prefix(BasicTeslaWeapon __instance, ref Vector3 endPoint)
@@ -411,14 +511,14 @@ namespace ZedZone.BetterSpecialWeapons
                 Transform attackerTransform = attacker != null ? attacker.transform : null;
                 IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
                 Vector2 end2 = new Vector2(endPoint.x, endPoint.y);
-                var hits = Physics2D.OverlapCircleAll(end2, 0.25f, 1 << CharacterLayer);
-                if (hits == null || hits.Length == 0) return;
+                int hitCount = Physics2D.OverlapCircle(end2, 0.25f, SpecialWeaponHelper.MakeLayerFilter(1 << CharacterLayer), s_endCols);
+                if (hitCount <= 0) return;
 
                 BasicCharacterController best = null;
                 float bestSq = float.PositiveInfinity;
-                for (int i = 0; i < hits.Length; i++)
+                for (int i = 0; i < hitCount; i++)
                 {
-                    var col = hits[i];
+                    var col = s_endCols[i];
                     if (col == null) continue;
                     if (attackerTransform != null && col.transform.IsChildOf(attackerTransform))
                         continue;
@@ -489,7 +589,7 @@ namespace ZedZone.BetterSpecialWeapons
                 float shockChance = SpecialWeaponHelper.ScalePerFrameChanceToInterval(__instance.burnRate, totalInterval);
                 if (UnityEngine.Random.value < shockChance)
                 {
-                    var gd = GameController.instance?.gameData;
+                    var gd = SpecialWeaponHelper.GetGameController()?.gameData;
                     if (gd != null)
                         victim.AddBuff(3, gd.inGameTime + __instance.burnTime);
                 }
@@ -627,7 +727,7 @@ namespace ZedZone.BetterSpecialWeapons
                     ? Mathf.Clamp(Plugin.TeslaChainFalloff.Value, 0.1f, 1.0f)
                     : 0.65f;
 
-                var gd = GameController.instance?.gameData;
+                var gd = SpecialWeaponHelper.GetGameController()?.gameData;
                 float buffEndTime = gd != null ? gd.inGameTime + __instance.burnTime : 0f;
                 float bulletForce = __instance.weaponAttr != null ? __instance.weaponAttr.bulletForce : 0f;
 
@@ -704,7 +804,7 @@ namespace ZedZone.BetterSpecialWeapons
                 float burnChance = SpecialWeaponHelper.ScalePerFrameChanceToInterval(__instance.burnRate, totalInterval);
                 if (UnityEngine.Random.value < burnChance)
                 {
-                    var gd = GameController.instance?.gameData;
+                    var gd = SpecialWeaponHelper.GetGameController()?.gameData;
                     if (gd != null)
                         victim.AddBuff(1, gd.inGameTime + __instance.burnTime);
                 }
@@ -827,34 +927,158 @@ namespace ZedZone.BetterSpecialWeapons
         }
     }
 
-    [HarmonyPatch]
-    internal static class Patch_BasicRangedWeapon_GetDamage_TerrainScope
+    /// <summary>
+    /// 使用原生钩子拦截 BasicRangedWeapon.get_damage：在非地形拆墙作用域内（99.9% 远程开火调用）零包装直接转发；
+    /// 若检测到其他模组已对 get_damage 打过 Harmony/原生补丁或原生挂钩失败，则自动回退到 HarmonyX 补丁。
+    /// </summary>
+    internal static unsafe class NativeDamageHook
     {
-        [HarmonyTargetMethod]
-        private static MethodBase TargetMethod()
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate float GetDamageNativeDelegate(IntPtr instancePtr, IntPtr methodInfo);
+
+        private static volatile bool _unloading;
+        private static INativeDetour _detour;
+        private static GetDamageNativeDelegate _callback;
+        private static GetDamageNativeDelegate _orig;
+
+        internal static int Install(Harmony harmony)
         {
-            return AccessTools.PropertyGetter(typeof(BasicRangedWeapon), nameof(BasicRangedWeapon.damage));
+            _unloading = false;
+            bool useFallback = false;
+            try
+            {
+                RuntimeHelpers.RunClassConstructor(typeof(BasicRangedWeapon).TypeHandle);
+                var method = AccessTools.PropertyGetter(typeof(BasicRangedWeapon), nameof(BasicRangedWeapon.damage));
+                if (method == null) return 0;
+
+                if (Harmony.GetPatchInfo(method) != null)
+                {
+                    Plugin.Logs?.LogInfo("Detected existing Harmony patch on BasicRangedWeapon.get_damage; using Harmony fallback.");
+                    useFallback = true;
+                }
+                else
+                {
+                    var field = Il2CppInteropUtils.GetIl2CppMethodInfoPointerFieldForGeneratedMethod(method);
+                    IntPtr methodInfoPtr = field != null ? (IntPtr)field.GetValue(null) : IntPtr.Zero;
+                    IntPtr nativePtr = methodInfoPtr != IntPtr.Zero
+                        ? UnityVersionHandler.Wrap((Il2CppMethodInfo*)methodInfoPtr).MethodPointer
+                        : IntPtr.Zero;
+
+                    if (nativePtr == IntPtr.Zero || HasNativeJumpPrologue(nativePtr))
+                    {
+                        if (nativePtr != IntPtr.Zero)
+                            Plugin.Logs?.LogInfo("Detected existing native detour on BasicRangedWeapon.get_damage; using Harmony fallback.");
+                        useFallback = true;
+                    }
+                    else
+                    {
+                        _callback = GetDamageDetour;
+                        _detour = INativeDetour.CreateAndApply(nativePtr, _callback, out _orig);
+                        if (_detour != null && _orig != null)
+                            return 1;
+                        useFallback = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Logs?.LogWarning($"Native get_damage hook failed ({ex.Message}); falling back to Harmony.");
+                useFallback = true;
+            }
+
+            if (useFallback && harmony != null)
+            {
+                try
+                {
+                    harmony.PatchAll(typeof(Fallback_BasicRangedWeapon_GetDamage));
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Logs?.LogWarning($"Harmony fallback for get_damage failed: {ex.Message}");
+                }
+            }
+
+            return 0;
         }
 
+        private static bool HasNativeJumpPrologue(IntPtr nativePtr)
+        {
+            byte b0 = *(byte*)nativePtr;
+            byte b1 = *((byte*)nativePtr + 1);
+            if (b0 == 0xE9 || b0 == 0xEB) return true;
+            if (b0 == 0xFF && b1 == 0x25) return true;
+            if ((b0 == 0x48 || b0 == 0x49) && b1 >= 0xB8 && b1 <= 0xBF) return true;
+            return false;
+        }
+
+        internal static void Uninstall()
+        {
+            _unloading = true;
+            if (_detour == null) return;
+            try
+            {
+                _detour.Dispose();
+                _detour = null;
+                _callback = null;
+                _orig = null;
+            }
+            catch (Exception ex)
+            {
+                // 解除失败时保留 detour、回调与原函数委托，保证后续原生跳入可安全透传。
+                Plugin.Logs?.LogWarning($"Failed to dispose native get_damage hook; keeping pass-through alive: {ex.Message}");
+            }
+        }
+
+        private static float GetDamageDetour(IntPtr instancePtr, IntPtr methodInfo)
+        {
+            float res = _orig(instancePtr, methodInfo);
+            if (_unloading || BeamWeaponState.TerrainScopeDepth <= 0 || instancePtr == IntPtr.Zero)
+                return res;
+            return ApplyTerrainScopeSlow(instancePtr, res);
+        }
+
+        internal static float ApplyTerrainScopeSlow(IntPtr instancePtr, float baseDamage)
+        {
+            try
+            {
+                var weapon = new BasicRangedWeapon(instancePtr);
+                var attr = weapon.weaponAttr;
+                if (attr == null || attr.damage <= 0.01f)
+                    return baseDamage;
+
+                if (attr.itemId == SpecialWeaponHelper.IdMiningLaser &&
+                    BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdMiningLaser)
+                {
+                    float mult = Plugin.LaserMiningMultiplier != null ? Plugin.LaserMiningMultiplier.Value : 1.0f;
+                    return baseDamage * (SpecialWeaponHelper.VanillaLaserTerrainDps / attr.damage) * mult;
+                }
+
+                if (attr.itemId == SpecialWeaponHelper.IdTeslaGun &&
+                    BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdTeslaGun)
+                {
+                    float mult = Plugin.TeslaTerrainDamageMultiplier != null ? Plugin.TeslaTerrainDamageMultiplier.Value : 1.0f;
+                    return baseDamage * (SpecialWeaponHelper.VanillaTeslaTerrainDps / attr.damage) * mult;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogOnce("native_get_damage_scope", ex);
+            }
+
+            return baseDamage;
+        }
+    }
+
+    [HarmonyPatch(typeof(BasicRangedWeapon), "get_damage")]
+    internal static class Fallback_BasicRangedWeapon_GetDamage
+    {
         [HarmonyPostfix]
         private static void Postfix(BasicRangedWeapon __instance, ref float __result)
         {
             if (BeamWeaponState.TerrainScopeDepth <= 0 || __instance == null) return;
-            var attr = __instance.weaponAttr;
-            if (attr == null || attr.damage <= 0.01f) return;
-
-            if (attr.itemId == SpecialWeaponHelper.IdMiningLaser &&
-                BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdMiningLaser)
-            {
-                float mult = Plugin.LaserMiningMultiplier != null ? Plugin.LaserMiningMultiplier.Value : 1.0f;
-                __result = __result * (SpecialWeaponHelper.VanillaLaserTerrainDps / attr.damage) * mult;
-            }
-            else if (attr.itemId == SpecialWeaponHelper.IdTeslaGun &&
-                     BeamWeaponState.TerrainScopeWeaponId == SpecialWeaponHelper.IdTeslaGun)
-            {
-                float mult = Plugin.TeslaTerrainDamageMultiplier != null ? Plugin.TeslaTerrainDamageMultiplier.Value : 1.0f;
-                __result = __result * (SpecialWeaponHelper.VanillaTeslaTerrainDps / attr.damage) * mult;
-            }
+            IntPtr ptr = __instance.Pointer;
+            if (ptr == IntPtr.Zero) return;
+            __result = NativeDamageHook.ApplyTerrainScopeSlow(ptr, __result);
         }
     }
 

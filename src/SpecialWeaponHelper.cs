@@ -24,9 +24,44 @@ namespace ZedZone.BetterSpecialWeapons
         internal const float DefaultBeamFireRateHz = 50f;
         internal const float DefaultLiquidInterval = 0.02f;
 
+        // 强引用缓存当前 GameController 包装，避免战斗高频读取触发弱引用重建。
+        private static GameController s_cachedGameController;
+        private static IntPtr s_cachedGameControllerPtr;
+
+        internal static void ClearCaches()
+        {
+            s_cachedGameController = null;
+            s_cachedGameControllerPtr = IntPtr.Zero;
+        }
+
+        internal static GameController GetGameController()
+        {
+            var gc = GameController.instance;
+            IntPtr ptr = gc == null ? IntPtr.Zero : gc.Pointer;
+            if (ptr != s_cachedGameControllerPtr)
+            {
+                s_cachedGameControllerPtr = ptr;
+                s_cachedGameController = gc;
+            }
+            return s_cachedGameController;
+        }
+
+        /// <summary>
+        /// 构造与 Physics2D.*All(..., layerMask) 语义一致的 ContactFilter2D，供 List 零分配重载使用。
+        /// </summary>
+        internal static ContactFilter2D MakeLayerFilter(int layerMask)
+        {
+            var filter = default(ContactFilter2D);
+            filter.NoFilter();
+            filter.useTriggers = Physics2D.queriesHitTriggers;
+            filter.SetLayerMask(layerMask);
+            filter.useLayerMask = true;
+            return filter;
+        }
+
         internal static IntPtr Ptr(Il2CppObjectBase obj)
         {
-            return obj == null ? IntPtr.Zero : IL2CPP.Il2CppObjectBaseToPtr(obj);
+            return obj == null ? IntPtr.Zero : obj.Pointer;
         }
 
         internal static int GetWeaponId(BasicRangedWeapon weapon)
@@ -71,7 +106,7 @@ namespace ZedZone.BetterSpecialWeapons
             var attr = weapon.weaponAttr;
             if (attr != null && attr.isMechWeapon) return false;
 
-            var localPlayer = GameController.instance?.playerCharacter;
+            var localPlayer = GetGameController()?.playerCharacter;
             if (localPlayer != null && Ptr(weapon.character) == Ptr(localPlayer))
                 return true;
 

@@ -48,6 +48,14 @@ namespace ZedZone.BetterSpecialWeapons
             LastExtinguishSoundTime.Remove(key);
         }
 
+        internal static void ClearAll()
+        {
+            LastDrainTime.Clear();
+            LastJetTime.Clear();
+            LastExtinguishTime.Clear();
+            LastExtinguishSoundTime.Clear();
+        }
+
         internal static bool TryGetTargetDps(BasicRangedWeapon weapon, out float targetDps, out bool isFlame)
         {
             targetDps = 0f;
@@ -132,11 +140,85 @@ namespace ZedZone.BetterSpecialWeapons
         typeof(Vector2), typeof(Vector2))]
     internal static class Patch_FlameThrower_CreateFlame_Damage
     {
-        private static readonly HashSet<IntPtr> PathHitDedup = new HashSet<IntPtr>();
-        private static readonly HashSet<IntPtr> KnockbackDedup = new HashSet<IntPtr>();
-        private static readonly HashSet<IntPtr> ExtinguishCharDedup = new HashSet<IntPtr>();
-        private static readonly HashSet<IntPtr> ExtinguishObjDedup = new HashSet<IntPtr>();
-        private static readonly HashSet<long> ExtinguishTileDedup = new HashSet<long>();
+        // 缓存预制体上的活 BasicExplosion 组件引用（按当前 GameController 生命周期隔离，不缓存缺失项，使用时实时读取最新字段值）。
+        private static IntPtr s_explosionCacheGcPtr;
+        private static readonly Dictionary<IntPtr, BasicExplosion> s_explosionCompCache =
+            new Dictionary<IntPtr, BasicExplosion>(8);
+
+        // 按线程与调用租借原生物理 List 与去重集合，常态零分配，同步重入（如 OnHit 回调内再次触发喷射）时自动隔离。
+        private sealed class LiquidScratch
+        {
+            public readonly Il2CppSystem.Collections.Generic.List<RaycastHit2D> Hits =
+                new Il2CppSystem.Collections.Generic.List<RaycastHit2D>(32);
+            public readonly Il2CppSystem.Collections.Generic.List<Collider2D> Cols =
+                new Il2CppSystem.Collections.Generic.List<Collider2D>(32);
+            public readonly HashSet<IntPtr> PathHitDedup = new HashSet<IntPtr>(32);
+            public readonly HashSet<IntPtr> KnockbackDedup = new HashSet<IntPtr>(32);
+            public readonly HashSet<IntPtr> ExtinguishCharDedup = new HashSet<IntPtr>(32);
+            public readonly HashSet<IntPtr> ExtinguishColDedup = new HashSet<IntPtr>(64);
+            public readonly HashSet<IntPtr> ExtinguishObjDedup = new HashSet<IntPtr>(32);
+            public readonly HashSet<long> ExtinguishTileDedup = new HashSet<long>(64);
+            public bool InUse;
+        }
+
+        [ThreadStatic]
+        private static LiquidScratch s_liquidScratch;
+
+        private static LiquidScratch RentLiquidScratch()
+        {
+            var s = s_liquidScratch ??= new LiquidScratch();
+            if (s.InUse)
+                return new LiquidScratch();
+            s.InUse = true;
+            return s;
+        }
+
+        private static void ReturnLiquidScratch(LiquidScratch s)
+        {
+            if (s == null) return;
+            s.PathHitDedup.Clear();
+            s.KnockbackDedup.Clear();
+            s.ExtinguishCharDedup.Clear();
+            s.ExtinguishColDedup.Clear();
+            s.ExtinguishObjDedup.Clear();
+            s.ExtinguishTileDedup.Clear();
+            s.InUse = false;
+        }
+
+        internal static void ClearCaches()
+        {
+            s_explosionCompCache.Clear();
+            s_explosionCacheGcPtr = IntPtr.Zero;
+        }
+
+        private static BasicExplosion GetLiveExplosionComponent(GameObject explosionPrefab)
+        {
+            if (explosionPrefab == null) return null;
+
+            IntPtr gcPtr = SpecialWeaponHelper.Ptr(SpecialWeaponHelper.GetGameController());
+            if (gcPtr != s_explosionCacheGcPtr)
+            {
+                s_explosionCompCache.Clear();
+                s_explosionCacheGcPtr = gcPtr;
+            }
+
+            IntPtr ptr = SpecialWeaponHelper.Ptr(explosionPrefab);
+            if (ptr != IntPtr.Zero && s_explosionCompCache.TryGetValue(ptr, out var cached))
+            {
+                if (cached != null && cached.gameObject != null && SpecialWeaponHelper.Ptr(cached.gameObject) == ptr)
+                    return cached;
+                s_explosionCompCache.Remove(ptr);
+            }
+
+            var explosion = explosionPrefab.GetComponent<BasicExplosion>();
+            if (explosion != null && ptr != IntPtr.Zero)
+            {
+                if (s_explosionCompCache.Count > 64)
+                    s_explosionCompCache.Clear();
+                s_explosionCompCache[ptr] = explosion;
+            }
+            return explosion;
+        }
 
         [HarmonyPrefix]
         private static void Prefix(
@@ -189,7 +271,7 @@ namespace ZedZone.BetterSpecialWeapons
                 }
             }
 
-            var parent = GameController.instance?.bulletParent;
+            var parent = SpecialWeaponHelper.GetGameController()?.bulletParent;
             if (parent != null)
                 __state = parent.childCount;
         }
@@ -206,7 +288,7 @@ namespace ZedZone.BetterSpecialWeapons
 
             try
             {
-                var parent = GameController.instance?.bulletParent;
+                var parent = SpecialWeaponHelper.GetGameController()?.bulletParent;
                 if (parent == null || parent.childCount <= __state) return;
 
                 var spawned = parent.GetChild(parent.childCount - 1);
@@ -220,11 +302,12 @@ namespace ZedZone.BetterSpecialWeapons
                     SpecialWeaponHelper.Ptr(vomit.scoreAttacker) != SpecialWeaponHelper.Ptr(__instance.character))
                     return;
 
-                var explosionPrefab = vomit.vomitExplosionEffectPrefab;
-                if (explosionPrefab == null) return;
-
-                var explosion = explosionPrefab.GetComponent<BasicExplosion>();
-                if (explosion == null || explosion.explodeDamage <= 0.001f) return;
+                var explosion = GetLiveExplosionComponent(vomit.vomitExplosionEffectPrefab);
+                if (explosion == null) return;
+                float explodeDamage = explosion.explodeDamage;
+                if (explodeDamage <= 0.001f) return;
+                float explodeRange = explosion.explodeRange;
+                float explosionForce = explosion.explositionForce;
 
                 float fallback = __instance.fireInterval > 0.005f
                     ? __instance.fireInterval
@@ -239,7 +322,7 @@ namespace ZedZone.BetterSpecialWeapons
 
                 float enemyScale = BasicCharacterController.GetEnemyDamageFloat(__instance.character);
                 float desiredJetDamage = Mathf.Max(0f, targetDps * dt * damageScale * enemyScale);
-                vomit.damageBalanceFloat = desiredJetDamage / explosion.explodeDamage;
+                vomit.damageBalanceFloat = desiredJetDamage / explodeDamage;
 
                 // 对喷射走廊执行沿途穿透与大型 Boss 部位补伤判定
                 bool doPath = isFlame
@@ -247,12 +330,12 @@ namespace ZedZone.BetterSpecialWeapons
                     : (Plugin.WaterGunPathPenetration != null && Plugin.WaterGunPathPenetration.Value);
 
                 if (doPath)
-                    ApplyPathPenetration(__instance, startPoint, endPoint, explosion, desiredJetDamage, dt, isFlame);
+                    ApplyPathPenetration(__instance, startPoint, endPoint, explodeRange, explosionForce, desiredJetDamage, dt, isFlame);
 
                 if (!isFlame)
                 {
                     if (Plugin.WaterGunKnockbackStrength != null && Plugin.WaterGunKnockbackStrength.Value > 0.01f)
-                        ApplyWaterGunKnockback(__instance, startPoint, endPoint, explosion, dt);
+                        ApplyWaterGunKnockback(__instance, startPoint, endPoint, explodeRange, dt);
 
                     if (Plugin.WaterGunExtinguishFire != null && Plugin.WaterGunExtinguishFire.Value)
                         ApplyWaterGunExtinguish(__instance, startPoint, endPoint);
@@ -304,7 +387,8 @@ namespace ZedZone.BetterSpecialWeapons
             BasicRangedWeapon_FlameThrower weapon,
             Vector2 startPoint,
             Vector2 endPoint,
-            BasicExplosion explosion,
+            float explodeRange,
+            float explosionForce,
             float jetDamage,
             float dt,
             bool isFlame)
@@ -321,7 +405,7 @@ namespace ZedZone.BetterSpecialWeapons
             if (segLen < 0.15f)
                 return;
 
-            float splashRadius = explosion.explodeRange > 0.25f ? explosion.explodeRange : 1.6f;
+            float splashRadius = explodeRange > 0.25f ? explodeRange : 1.6f;
             Vector2 dir = seg / segLen;
             float maxPathDist = segLen;
 
@@ -340,91 +424,91 @@ namespace ZedZone.BetterSpecialWeapons
                 ? Mathf.Clamp(Plugin.LiquidPathHitRadius.Value, 0.3f, 2.0f)
                 : 0.85f;
 
-            int charMask = SpecialWeaponHelper.GetAllCharactersLayerMask();
-            var hits = Physics2D.CircleCastAll(sweepOrigin, pathRadius, dir, maxPathDist, charMask);
-            var closeCols = Physics2D.OverlapCircleAll(sweepOrigin + dir * 0.45f, Mathf.Max(pathRadius, 1.15f), charMask);
-
-            bool hasSweepHits = hits != null && hits.Length > 0;
-            bool hasCloseCols = closeCols != null && closeCols.Length > 0;
-            if (!hasSweepHits && !hasCloseCols)
-                return;
-
-            IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
-            var gd = GameController.instance?.gameData;
-            float burnChance = isFlame
-                ? SpecialWeaponHelper.ScalePerFrameChanceToInterval(weapon.burnRate > 0f ? weapon.burnRate : 0.12f, dt)
-                : 0f;
-            float burnEndTime = (gd != null && weapon.burnTime > 0f) ? gd.inGameTime + weapon.burnTime : 0f;
-
-            float pushMag = isFlame
-                ? Mathf.Clamp(explosion.explositionForce * 0.08f, 2f, 12f)
-                : Mathf.Clamp(explosion.explositionForce * 0.22f, 10f, 45f);
-            Vector2 pushForce = dir * pushMag;
-
-            // 与原版 BasicExplosion 判定保持一致：只有角色根节点处于落点爆炸圈内时，落点爆炸才会出伤
-            float explosionRootSafeRadius = splashRadius * 0.92f;
-
-            PathHitDedup.Clear();
-            var scope = CharacterHitContext.AttackerScope(attacker);
+            var scratch = RentLiquidScratch();
             try
             {
-                void ProcessCandidate(Collider2D col, Vector2 hitPoint)
+                ContactFilter2D charFilter = SpecialWeaponHelper.MakeLayerFilter(SpecialWeaponHelper.GetAllCharactersLayerMask());
+                int sweepCount = Physics2D.CircleCast(sweepOrigin, pathRadius, dir, charFilter, scratch.Hits, maxPathDist);
+                int closeCount = Physics2D.OverlapCircle(sweepOrigin + dir * 0.45f, Mathf.Max(pathRadius, 1.15f), charFilter, scratch.Cols);
+
+                if (sweepCount <= 0 && closeCount <= 0)
+                    return;
+
+                IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
+                var gd = SpecialWeaponHelper.GetGameController()?.gameData;
+                float burnChance = isFlame
+                    ? SpecialWeaponHelper.ScalePerFrameChanceToInterval(weapon.burnRate > 0f ? weapon.burnRate : 0.12f, dt)
+                    : 0f;
+                float burnEndTime = (gd != null && weapon.burnTime > 0f) ? gd.inGameTime + weapon.burnTime : 0f;
+
+                float pushMag = isFlame
+                    ? Mathf.Clamp(explosionForce * 0.08f, 2f, 12f)
+                    : Mathf.Clamp(explosionForce * 0.22f, 10f, 45f);
+                Vector2 pushForce = dir * pushMag;
+
+                // 与原版 BasicExplosion 判定保持一致：只有角色根节点处于落点爆炸圈内时，落点爆炸才会出伤
+                float explosionRootSafeRadius = splashRadius * 0.92f;
+                var pathHitDedup = scratch.PathHitDedup;
+                pathHitDedup.Clear();
+
+                var scope = CharacterHitContext.AttackerScope(attacker);
+                try
                 {
-                    if (col == null) return;
-
-                    var victim = BasicCharacterController.GetCharacterFromCollider(col);
-                    if (victim == null || victim.deadFlag) return;
-
-                    IntPtr vPtr = SpecialWeaponHelper.Ptr(victim);
-                    if (vPtr == IntPtr.Zero || vPtr == attackerPtr || !PathHitDedup.Add(vPtr))
-                        return;
-
-                    // 依据原版 BasicExplosion 实际测距基准（transform.position）去重：
-                    // 普通目标在落点圈内由落点爆炸结算；大型多部位 Boss 若根节点距落点 >= explodeRange 则由本路径精准出伤
-                    Vector3 root3 = victim.transform.position;
-                    Vector2 rootPos = new Vector2(root3.x, root3.y);
-                    if (Vector2.Distance(rootPos, endPoint) < explosionRootSafeRadius)
-                        return;
-
-                    // 高压喷水枪沿途为所有经过的角色熄灭火焰并施加潮湿（含友方）
-                    if (!isFlame)
+                    void ProcessCandidate(Collider2D col, Vector2 hitPoint)
                     {
-                        victim.RemoveBuff(1);
-                        if (gd != null)
-                            victim.AddBuff(8, gd.inGameTime + 6f);
-                    }
+                        if (col == null) return;
 
-                    if (!BeamWeaponState.CanDamageTarget(attacker, victim))
-                        return;
+                        var victim = BasicCharacterController.GetCharacterFromCollider(col);
+                        if (victim == null || victim.deadFlag) return;
 
-                    if (jetDamage > 0.01f)
-                    {
-                        Vector2 resolvedHit = hitPoint;
-                        if (resolvedHit.sqrMagnitude < 0.0001f)
+                        IntPtr vPtr = SpecialWeaponHelper.Ptr(victim);
+                        if (vPtr == IntPtr.Zero || vPtr == attackerPtr || !pathHitDedup.Add(vPtr))
+                            return;
+
+                        // 依据原版 BasicExplosion 实际测距基准（transform.position）去重：
+                        // 普通目标在落点圈内由落点爆炸结算；大型多部位 Boss 若根节点距落点 >= explodeRange 则由本路径精准出伤
+                        Vector3 root3 = victim.transform.position;
+                        Vector2 rootPos = new Vector2(root3.x, root3.y);
+                        if (Vector2.Distance(rootPos, endPoint) < explosionRootSafeRadius)
+                            return;
+
+                        // 高压喷水枪沿途为所有经过的角色熄灭火焰并施加潮湿（含友方）
+                        if (!isFlame)
                         {
-                            Vector3 t3 = victim.GetTorsePositionOrRoot();
-                            resolvedHit = new Vector2(t3.x, t3.y);
+                            victim.RemoveBuff(1);
+                            if (gd != null)
+                                victim.AddBuff(8, gd.inGameTime + 6f);
                         }
-                        var bodyPart = col.GetComponent<CharacterBodyPart>();
-                        victim.OnHit(jetDamage, resolvedHit, pushForce, bodyPart, 1f, true, true, true, true);
-                        HordeScoreTracker.NoteDamage(victim, attacker, jetDamage);
+
+                        if (!BeamWeaponState.CanDamageTarget(attacker, victim))
+                            return;
+
+                        if (jetDamage > 0.01f)
+                        {
+                            Vector2 resolvedHit = hitPoint;
+                            if (resolvedHit.sqrMagnitude < 0.0001f)
+                            {
+                                Vector3 t3 = victim.GetTorsePositionOrRoot();
+                                resolvedHit = new Vector2(t3.x, t3.y);
+                            }
+                            var bodyPart = col.GetComponent<CharacterBodyPart>();
+                            victim.OnHit(jetDamage, resolvedHit, pushForce, bodyPart, 1f, true, true, true, true);
+                            HordeScoreTracker.NoteDamage(victim, attacker, jetDamage);
+                        }
+
+                        if (isFlame && !victim.deadFlag && gd != null && burnEndTime > 0f && UnityEngine.Random.value < burnChance)
+                            victim.AddBuff(1, burnEndTime);
                     }
 
-                    if (isFlame && !victim.deadFlag && gd != null && burnEndTime > 0f && UnityEngine.Random.value < burnChance)
-                        victim.AddBuff(1, burnEndTime);
-                }
-
-                if (hasSweepHits)
-                {
-                    for (int i = 0; i < hits.Length; i++)
-                        ProcessCandidate(hits[i].collider, hits[i].point);
-                }
-
-                if (hasCloseCols)
-                {
-                    for (int i = 0; i < closeCols.Length; i++)
+                    for (int i = 0; i < sweepCount; i++)
                     {
-                        var col = closeCols[i];
+                        var hit = scratch.Hits[i];
+                        ProcessCandidate(hit.collider, hit.point);
+                    }
+
+                    for (int i = 0; i < closeCount; i++)
+                    {
+                        var col = scratch.Cols[i];
                         if (col == null) continue;
                         Bounds cb = col.bounds;
                         Vector2 colPos = new Vector2(cb.center.x, cb.center.y);
@@ -436,11 +520,14 @@ namespace ZedZone.BetterSpecialWeapons
                         ProcessCandidate(col, colPos);
                     }
                 }
+                finally
+                {
+                    scope.Dispose();
+                }
             }
             finally
             {
-                scope.Dispose();
-                PathHitDedup.Clear();
+                ReturnLiquidScratch(scratch);
             }
         }
 
@@ -448,7 +535,7 @@ namespace ZedZone.BetterSpecialWeapons
             BasicRangedWeapon_FlameThrower weapon,
             Vector2 startPoint,
             Vector2 endPoint,
-            BasicExplosion explosion,
+            float explodeRange,
             float dt)
         {
             var attacker = weapon.character;
@@ -471,19 +558,22 @@ namespace ZedZone.BetterSpecialWeapons
             float pathRadius = Plugin.LiquidPathHitRadius != null
                 ? Mathf.Clamp(Plugin.LiquidPathHitRadius.Value, 0.3f, 2.0f)
                 : 0.85f;
-            float splashRadius = Mathf.Max(explosion != null && explosion.explodeRange > 0.25f ? explosion.explodeRange : 1.6f, 1.9f);
-            int charMask = SpecialWeaponHelper.GetAllCharactersLayerMask();
+            float splashRadius = Mathf.Max(explodeRange > 0.25f ? explodeRange : 1.6f, 1.9f);
+            ContactFilter2D charFilter = SpecialWeaponHelper.MakeLayerFilter(SpecialWeaponHelper.GetAllCharactersLayerMask());
 
-            var streamHits = Physics2D.CircleCastAll(sweepOrigin, Mathf.Max(pathRadius, 0.9f), sweepDir, maxPathDist, charMask);
-            var endCols = Physics2D.OverlapCircleAll(endPoint, splashRadius, charMask);
-
-            IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
-            float refMass = (attacker?.m_rigidbody != null && attacker.m_rigidbody.mass > 0.01f) ? attacker.m_rigidbody.mass : 1f;
-            float strength = Mathf.Clamp(Plugin.WaterGunKnockbackStrength.Value, 0f, 3f);
-
-            KnockbackDedup.Clear();
+            var scratch = RentLiquidScratch();
             try
             {
+                int streamCount = Physics2D.CircleCast(sweepOrigin, Mathf.Max(pathRadius, 0.9f), sweepDir, charFilter, scratch.Hits, maxPathDist);
+                int endCount = Physics2D.OverlapCircle(endPoint, splashRadius, charFilter, scratch.Cols);
+
+                IntPtr attackerPtr = SpecialWeaponHelper.Ptr(attacker);
+                float refMass = (attacker?.m_rigidbody != null && attacker.m_rigidbody.mass > 0.01f) ? attacker.m_rigidbody.mass : 1f;
+                float strength = Mathf.Clamp(Plugin.WaterGunKnockbackStrength.Value, 0f, 3f);
+
+                var knockbackDedup = scratch.KnockbackDedup;
+                knockbackDedup.Clear();
+
                 void PushCollider(Collider2D col)
                 {
                     if (col == null) return;
@@ -491,7 +581,7 @@ namespace ZedZone.BetterSpecialWeapons
                     if (victim == null || victim.deadFlag) return;
 
                     IntPtr vPtr = SpecialWeaponHelper.Ptr(victim);
-                    if (vPtr == IntPtr.Zero || vPtr == attackerPtr || !KnockbackDedup.Add(vPtr))
+                    if (vPtr == IntPtr.Zero || vPtr == attackerPtr || !knockbackDedup.Add(vPtr))
                         return;
                     if (!BeamWeaponState.CanDamageTarget(attacker, victim))
                         return;
@@ -515,21 +605,15 @@ namespace ZedZone.BetterSpecialWeapons
                     victim.extraVelocity = nextExtra;
                 }
 
-                if (streamHits != null)
-                {
-                    for (int i = 0; i < streamHits.Length; i++)
-                        PushCollider(streamHits[i].collider);
-                }
+                for (int i = 0; i < streamCount; i++)
+                    PushCollider(scratch.Hits[i].collider);
 
-                if (endCols != null)
-                {
-                    for (int i = 0; i < endCols.Length; i++)
-                        PushCollider(endCols[i]);
-                }
+                for (int i = 0; i < endCount; i++)
+                    PushCollider(scratch.Cols[i]);
             }
             finally
             {
-                KnockbackDedup.Clear();
+                ReturnLiquidScratch(scratch);
             }
         }
 
@@ -570,28 +654,35 @@ namespace ZedZone.BetterSpecialWeapons
                 ? Mathf.Clamp(Plugin.WaterGunExtinguishRadius.Value, 0.8f, 5.0f)
                 : 2.2f;
 
-            var gd = GameController.instance?.gameData;
+            var gc = SpecialWeaponHelper.GetGameController();
+            var gd = gc?.gameData;
             float wetEndTime = gd != null ? gd.inGameTime + 6f : 0f;
             bool extinguishedAny = false;
 
-            ExtinguishCharDedup.Clear();
-            ExtinguishObjDedup.Clear();
-            ExtinguishTileDedup.Clear();
+            var scratch = RentLiquidScratch();
+            var extinguishCharDedup = scratch.ExtinguishCharDedup;
+            var extinguishColDedup = scratch.ExtinguishColDedup;
+            var extinguishObjDedup = scratch.ExtinguishObjDedup;
+            var extinguishTileDedup = scratch.ExtinguishTileDedup;
+            extinguishCharDedup.Clear();
+            extinguishColDedup.Clear();
+            extinguishObjDedup.Clear();
+            extinguishTileDedup.Clear();
 
             try
             {
                 // 1. 熄灭角色身上的火焰 Buff（含友方、宠物、僵尸，以及朝自身脚下 1.8m 内喷水时的自己）
-                int charMask = SpecialWeaponHelper.GetAllCharactersLayerMask();
-                var charCols = Physics2D.OverlapCircleAll(endPoint, extRadius, charMask);
-                var streamHits = maxPathDist > 0.15f
-                    ? Physics2D.CircleCastAll(sweepOrigin, Mathf.Min(extRadius * 0.6f, 1.1f), dir, maxPathDist, charMask)
-                    : null;
+                ContactFilter2D charFilter = SpecialWeaponHelper.MakeLayerFilter(SpecialWeaponHelper.GetAllCharactersLayerMask());
+                int charCount = Physics2D.OverlapCircle(endPoint, extRadius, charFilter, scratch.Cols);
+                int streamCount = maxPathDist > 0.15f
+                    ? Physics2D.CircleCast(sweepOrigin, Mathf.Min(extRadius * 0.6f, 1.1f), dir, charFilter, scratch.Hits, maxPathDist)
+                    : 0;
 
                 void ExtinguishCharacter(BasicCharacterController ch)
                 {
                     if (ch == null) return;
                     IntPtr cPtr = SpecialWeaponHelper.Ptr(ch);
-                    if (cPtr == IntPtr.Zero || !ExtinguishCharDedup.Add(cPtr))
+                    if (cPtr == IntPtr.Zero || !extinguishCharDedup.Add(cPtr))
                         return;
 
                     ch.RemoveBuff(1);
@@ -599,24 +690,17 @@ namespace ZedZone.BetterSpecialWeapons
                         ch.AddBuff(8, wetEndTime);
                 }
 
-                if (charCols != null)
-                {
-                    for (int i = 0; i < charCols.Length; i++)
-                        ExtinguishCharacter(BasicCharacterController.GetCharacterFromCollider(charCols[i]));
-                }
+                for (int i = 0; i < charCount; i++)
+                    ExtinguishCharacter(BasicCharacterController.GetCharacterFromCollider(scratch.Cols[i]));
 
-                if (streamHits != null)
-                {
-                    for (int i = 0; i < streamHits.Length; i++)
-                        ExtinguishCharacter(BasicCharacterController.GetCharacterFromCollider(streamHits[i].collider));
-                }
+                for (int i = 0; i < streamCount; i++)
+                    ExtinguishCharacter(BasicCharacterController.GetCharacterFromCollider(scratch.Hits[i].collider));
 
                 if (attacker != null && Vector2.Distance(bodyOrigin, endPoint) <= 1.8f)
                     ExtinguishCharacter(attacker);
 
                 // 2. & 4. 熄灭地面火（ChunkData TileState.Fire）与体素火（VoxelFireSystem），并留下短暂水渍抑制复燃
                 var mapCtrl = MapController.instance;
-                var gc = GameController.instance;
                 if (mapCtrl != null)
                 {
                     sbyte zLevel = mapCtrl.currentZLevel;
@@ -624,7 +708,7 @@ namespace ZedZone.BetterSpecialWeapons
                     void ProcessTile(int tx, int ty)
                     {
                         long key = ((long)tx << 32) | (uint)ty;
-                        if (!ExtinguishTileDedup.Add(key))
+                        if (!extinguishTileDedup.Add(key))
                             return;
 
                         var coord = new Vector2Int(tx, ty);
@@ -640,7 +724,8 @@ namespace ZedZone.BetterSpecialWeapons
                             var stateList = status?.tileStateDataList;
                             if (stateList != null)
                             {
-                                for (int s = 0; s < stateList.Count; s++)
+                                int sCount = stateList.Count;
+                                for (int s = 0; s < sCount; s++)
                                 {
                                     var sd = stateList[s];
                                     if (sd != null && sd.tileState == TileState.Fire)
@@ -698,68 +783,75 @@ namespace ZedZone.BetterSpecialWeapons
                     }
                 }
 
-                // 3. 熄灭燃烧地形物体与燃烧尸体（TerrainObject / TerrainObject_Corpse）
+                // 3. 熄灭燃烧地形物体与燃烧尸体（保留尸体优先逻辑，支持嵌套父级尸体层级）
                 int terrainMask = GameConfigs.terrainObjectLayerMask.value;
                 if (terrainMask != 0)
                 {
+                    ContactFilter2D terrainFilter = SpecialWeaponHelper.MakeLayerFilter(terrainMask);
+
                     void CheckTerrainAt(Vector2 center, float r)
                     {
-                        var cols = Physics2D.OverlapCircleAll(center, r, terrainMask);
-                        if (cols == null) return;
+                        int colCount = Physics2D.OverlapCircle(center, r, terrainFilter, scratch.Cols);
+                        if (colCount <= 0) return;
 
-                        for (int i = 0; i < cols.Length; i++)
+                        for (int i = 0; i < colCount; i++)
                         {
-                            var col = cols[i];
+                            var col = scratch.Cols[i];
                             if (col == null) continue;
+                            IntPtr colPtr = SpecialWeaponHelper.Ptr(col);
+                            if (colPtr == IntPtr.Zero || !extinguishColDedup.Add(colPtr))
+                                continue;
 
-                            var corpse = col.GetComponentInParent<TerrainObject_Corpse>();
+                            var obj = col.GetComponentInParent<TerrainObject>();
+                            if (obj == null) continue;
+
+                            var corpse = obj.TryCast<TerrainObject_Corpse>();
+                            if (corpse == null && obj.transform != null && obj.transform.parent != null)
+                                corpse = obj.transform.parent.GetComponentInParent<TerrainObject_Corpse>();
+
                             if (corpse != null)
                             {
                                 IntPtr cPtr = SpecialWeaponHelper.Ptr(corpse);
-                                if (cPtr != IntPtr.Zero && ExtinguishObjDedup.Add(cPtr))
+                                if (cPtr == IntPtr.Zero || !extinguishObjDedup.Add(cPtr))
+                                    continue;
+
+                                var cData = corpse.objectData;
+                                bool hadCorpseFire = false;
+                                if (cData != null)
                                 {
-                                    var cData = corpse.objectData;
-                                    bool hadCorpseFire = false;
-                                    if (cData != null)
+                                    if (cData.fireBurningProcess > 0f)
                                     {
-                                        if (cData.fireBurningProcess > 0f)
-                                        {
-                                            cData.fireBurningProcess = 0f;
-                                            hadCorpseFire = true;
-                                        }
-                                        if (RemoveFireStateFromObjectData(cData))
-                                            hadCorpseFire = true;
+                                        cData.fireBurningProcess = 0f;
+                                        hadCorpseFire = true;
                                     }
-                                    corpse.ExtinguishCorpse();
-                                    if (hadCorpseFire) extinguishedAny = true;
+                                    if (RemoveFireStateFromObjectData(cData))
+                                        hadCorpseFire = true;
                                 }
+                                corpse.ExtinguishCorpse();
+                                if (hadCorpseFire) extinguishedAny = true;
                                 continue;
                             }
 
-                            var obj = col.GetComponentInParent<TerrainObject>();
-                            if (obj != null)
+                            IntPtr oPtr = SpecialWeaponHelper.Ptr(obj);
+                            if (oPtr == IntPtr.Zero || !extinguishObjDedup.Add(oPtr))
+                                continue;
+
+                            var oData = obj.objectData;
+                            bool hadObjFire = false;
+                            if (oData != null)
                             {
-                                IntPtr oPtr = SpecialWeaponHelper.Ptr(obj);
-                                if (oPtr != IntPtr.Zero && ExtinguishObjDedup.Add(oPtr))
+                                if (oData.fireBurningProcess > 0f)
                                 {
-                                    var oData = obj.objectData;
-                                    bool hadObjFire = false;
-                                    if (oData != null)
-                                    {
-                                        if (oData.fireBurningProcess > 0f)
-                                        {
-                                            oData.fireBurningProcess = 0f;
-                                            hadObjFire = true;
-                                        }
-                                        if (RemoveFireStateFromObjectData(oData))
-                                            hadObjFire = true;
-                                    }
-                                    if (hadObjFire)
-                                    {
-                                        obj.RemoveTileStateEffect(TileState.Fire);
-                                        extinguishedAny = true;
-                                    }
+                                    oData.fireBurningProcess = 0f;
+                                    hadObjFire = true;
                                 }
+                                if (RemoveFireStateFromObjectData(oData))
+                                    hadObjFire = true;
+                            }
+                            if (hadObjFire)
+                            {
+                                obj.RemoveTileStateEffect(TileState.Fire);
+                                extinguishedAny = true;
                             }
                         }
                     }
@@ -788,9 +880,7 @@ namespace ZedZone.BetterSpecialWeapons
             }
             finally
             {
-                ExtinguishCharDedup.Clear();
-                ExtinguishObjDedup.Clear();
-                ExtinguishTileDedup.Clear();
+                ReturnLiquidScratch(scratch);
             }
         }
 

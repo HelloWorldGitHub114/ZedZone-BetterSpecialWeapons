@@ -19,9 +19,10 @@ namespace ZedZone.BetterSpecialWeapons
     {
         public const string PluginGuid = "zedzone.betterspecialweapons";
         public const string PluginName = "Better Special Weapons";
-        public const string PluginVersion = "1.3.0";
+        public const string PluginVersion = "1.3.1";
 
         internal static ManualLogSource Logs;
+        private Harmony _harmony;
 
         // 通用设置
         internal static ConfigEntry<bool> Enabled;
@@ -160,7 +161,7 @@ namespace ZedZone.BetterSpecialWeapons
                 return;
             }
 
-            var harmony = new Harmony(PluginGuid);
+            _harmony = new Harmony(PluginGuid);
             int applied = 0;
             int skipped = 0;
 
@@ -182,7 +183,6 @@ namespace ZedZone.BetterSpecialWeapons
                 typeof(Patch_BasicLaserWeapon_HitTerrainObject_Scope),
                 typeof(Patch_BasicLaserWeapon_HitUnderground_Scope),
                 typeof(Patch_BasicTeslaWeapon_HitTerrainObject_Scope),
-                typeof(Patch_BasicRangedWeapon_GetDamage_TerrainScope),
                 typeof(Patch_BasicTeslaWeapon_Human_FireEnergy),
                 typeof(Patch_BasicLaserWeapon_Human_FireEnergy),
 
@@ -194,14 +194,27 @@ namespace ZedZone.BetterSpecialWeapons
 
             foreach (var patchType in patchTypes)
             {
-                if (PatchOne(harmony, patchType))
+                if (PatchOne(_harmony, patchType))
                     applied++;
                 else
                     skipped++;
             }
 
-            int hooked = harmony.GetPatchedMethods().Count();
-            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} method(s) hooked.");
+            int nativeHooked = NativeDamageHook.Install(_harmony);
+            int hooked = _harmony.GetPatchedMethods().Count();
+            Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} Harmony method(s) + {nativeHooked} native hook(s).");
+        }
+
+        public override bool Unload()
+        {
+            NativeDamageHook.Uninstall();
+            _harmony?.UnpatchSelf();
+            _harmony = null;
+            BeamWeaponState.ClearAll();
+            LiquidWeaponState.ClearAll();
+            Patch_FlameThrower_CreateFlame_Damage.ClearCaches();
+            SpecialWeaponHelper.ClearCaches();
+            return true;
         }
 
         private static bool PatchOne(Harmony harmony, Type patchType)
