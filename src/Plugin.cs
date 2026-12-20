@@ -19,7 +19,7 @@ namespace ZedZone.BetterSpecialWeapons
     {
         public const string PluginGuid = "zedzone.betterspecialweapons";
         public const string PluginName = "Better Special Weapons";
-        public const string PluginVersion = "1.3.2";
+        public const string PluginVersion = "1.3.3";
 
         internal static ManualLogSource Logs;
         private Harmony _harmony;
@@ -184,8 +184,7 @@ namespace ZedZone.BetterSpecialWeapons
                 typeof(Patch_BasicLaserWeapon_HitUnderground_Scope),
                 typeof(Patch_BasicTeslaWeapon_HitTerrainObject_Scope),
                 typeof(Patch_BasicRangedWeapon_GetDamage),
-                typeof(Patch_BasicTeslaWeapon_Human_FireEnergy),
-                typeof(Patch_BasicLaserWeapon_Human_FireEnergy),
+                typeof(Patch_BeamEnergyDrain),
 
                 // 火焰喷射器与高压喷水枪真实时间耗液、精准落点伤害与沿途穿透判定
                 typeof(Patch_FlameThrower_Human_FireLiquid),

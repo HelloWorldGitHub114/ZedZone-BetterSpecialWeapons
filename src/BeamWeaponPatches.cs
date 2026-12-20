@@ -103,7 +103,7 @@ namespace ZedZone.BetterSpecialWeapons
         }
 
         /// <summary>
-        /// 按真实流逝时间计算本次 Fire_EnergyWeapon 应当扣除的精确电量。
+        /// 按真实流逝时间计算本次开火 应当扣除的精确电量。
         /// </summary>
         internal static float ComputeRealTimeEnergyDrain(BasicRangedWeapon weapon, float fallbackInterval)
         {
@@ -957,64 +957,41 @@ namespace ZedZone.BetterSpecialWeapons
         }
     }
 
-    /// <summary>
-    /// 修复特斯拉枪原版耗电公式 Bug：按真实流逝时间与标称 batteryEnergyPerSec 精确扣除电量。
-    /// </summary>
-    [HarmonyPatch(typeof(BasicTeslaWeapon_Human), nameof(BasicTeslaWeapon_Human.Fire_EnergyWeapon))]
-    internal static class Patch_BasicTeslaWeapon_Human_FireEnergy
+    // 在外层结算耗电，让两把光束武器直接执行游戏自身的能量开火逻辑。
+    [HarmonyPatch(typeof(BasicRangedWeapon), nameof(BasicRangedWeapon.Fire), typeof(float))]
+    internal static class Patch_BeamEnergyDrain
     {
         [HarmonyPrefix]
-        private static void Prefix(BasicTeslaWeapon_Human __instance, out float __state)
+        private static void Prefix(BasicRangedWeapon __instance, out float __state)
         {
             __state = -1f;
-            if (Plugin.FixEnergyDrainBug == null || !Plugin.FixEnergyDrainBug.Value) return;
+            if (!Plugin.FixEnergyDrainBug.Value) return;
+            if (__instance.TryCast<BasicLaserWeapon_Human>() == null &&
+                __instance.TryCast<BasicTeslaWeapon_Human>() == null) return;
+
             if (BeamWeaponState.TryReadBatteryEnergy(__instance, out float before))
                 __state = before;
         }
 
         [HarmonyPostfix]
-        private static void Postfix(BasicTeslaWeapon_Human __instance, float __state)
+        private static void Postfix(BasicRangedWeapon __instance, float __state, bool __runOriginal)
         {
-            if (__state < 0f || __instance == null) return;
+            if (!__runOriginal || __state <= 0f || __instance == null) return;
             try
             {
-                float exactCost = BeamWeaponState.ComputeRealTimeEnergyDrain(__instance, SpecialWeaponHelper.GetTeslaFireInterval());
-                BeamWeaponState.WriteBatteryEnergy(__instance, __state - exactCost);
+                // 空扣扳机和冷却期间不推进耗电计时。
+                if (!BeamWeaponState.TryReadBatteryEnergy(__instance, out float after) || after >= __state)
+                    return;
+
+                float interval = __instance.TryCast<BasicLaserWeapon_Human>() != null
+                    ? SpecialWeaponHelper.GetLaserFireInterval()
+                    : SpecialWeaponHelper.GetTeslaFireInterval();
+                float cost = BeamWeaponState.ComputeRealTimeEnergyDrain(__instance, interval);
+                BeamWeaponState.WriteBatteryEnergy(__instance, __state - cost);
             }
             catch (Exception ex)
             {
-                Plugin.LogOnce("tesla_energy_fix", ex);
-            }
-        }
-    }
-
-    /// <summary>
-    /// 修复采矿激光器原版耗电公式 Bug。
-    /// </summary>
-    [HarmonyPatch(typeof(BasicLaserWeapon_Human), nameof(BasicLaserWeapon_Human.Fire_EnergyWeapon))]
-    internal static class Patch_BasicLaserWeapon_Human_FireEnergy
-    {
-        [HarmonyPrefix]
-        private static void Prefix(BasicLaserWeapon_Human __instance, out float __state)
-        {
-            __state = -1f;
-            if (Plugin.FixEnergyDrainBug == null || !Plugin.FixEnergyDrainBug.Value) return;
-            if (BeamWeaponState.TryReadBatteryEnergy(__instance, out float before))
-                __state = before;
-        }
-
-        [HarmonyPostfix]
-        private static void Postfix(BasicLaserWeapon_Human __instance, float __state)
-        {
-            if (__state < 0f || __instance == null) return;
-            try
-            {
-                float exactCost = BeamWeaponState.ComputeRealTimeEnergyDrain(__instance, SpecialWeaponHelper.GetLaserFireInterval());
-                BeamWeaponState.WriteBatteryEnergy(__instance, __state - exactCost);
-            }
-            catch (Exception ex)
-            {
-                Plugin.LogOnce("laser_energy_fix", ex);
+                Plugin.LogOnce("beam_energy_fix", ex);
             }
         }
     }
